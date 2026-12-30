@@ -104,14 +104,13 @@ function splitNameAndParent(filePath: string): [string, string] {
   return [partName, parent];
 }
 
-async function storePathTreeInMongo(
-  fd: FileHandle,
-  node: PathTreeNode,
-  archivePath: string,
-  currentPath: string[] = [],
-): Promise<void> {
+async function readArchive(archivePath: string) {
+  const reader = new MultiZipReader();
+  await reader.loadArchive(archivePath);
+
   const documents: FileDocument[] = [];
   const dirDocuments: DirectoryDocument[] = [];
+  const fd = await fs.promises.open(archivePath, 'r');
 
   async function traverse(n: PathTreeNode, path: string[]) {
     if (n.files && n.files.size > 0) {
@@ -156,7 +155,20 @@ async function storePathTreeInMongo(
     }
   }
 
-  await traverse(node, currentPath);
+  try {
+    const { size } = await fd.stat();
+    await traverse(reader.pathTree, []);
+    return { documents, dirDocuments, size, fileCount: countNode(reader.pathTree) };
+  } finally {
+    await fd.close();
+  }
+}
+
+async function storeArchiveInMongo(archivePath: string, archive: Awaited<ReturnType<typeof readArchive>>): Promise<void> {
+  const { documents, dirDocuments, size, fileCount } = archive;
+
+  await filesCollection.deleteMany({ archivePath });
+  await directoryCollection.deleteMany({ archivePath });
 
   if (documents.length > 0) {
     await filesCollection.insertMany(documents, { ordered: false })
@@ -171,6 +183,8 @@ async function storePathTreeInMongo(
         if (err.code !== 11000) throw err;
       });
   }
+
+  await sourcesCollection.insertOne({ archivePath, size, fileCount });
 }
 
 async function doParse() {
@@ -260,34 +274,16 @@ async function doParse() {
 
       console.log('Parsing ' + fullPath);
 
-      const reader = new MultiZipReader();
-      const stats = fs.statSync(fullPath);
-      try {
-        await reader.loadArchive(fullPath);
-      } catch (err) {
-        console.log(err);
+      const archive = await readArchive(fullPath).catch(err => {
+        console.error(`Skipping archive ${fullPath}:`, err);
+        return null;
+      });
+      if (archive === null) {
         continue;
       }
-      const total = countNode(reader.pathTree);
-      const fd = await fs.promises.open(fullPath, 'r');
 
-      await filesCollection.deleteMany({ archivePath: fullPath });
-      await directoryCollection.deleteMany({ archivePath: fullPath });
-
-      try {
-        totalFiles += total;
-
-        // Store file docs
-        await storePathTreeInMongo(fd, reader.pathTree, fullPath);
-        const sourceDoc: SourceDocument = {
-          archivePath: fullPath,
-          size: stats.size,
-          fileCount: total
-        };
-        await sourcesCollection.insertOne(sourceDoc);
-      } finally {
-        fd.close();
-      }
+      await storeArchiveInMongo(fullPath, archive);
+      totalFiles += archive.fileCount;
     }
   }
   console.log(`Indexed New Files: ${totalFiles}`);
